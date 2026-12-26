@@ -49,7 +49,9 @@ const uint32_t CAN_BAUD_RATE = 500E3;
 // Provisional local addresses and project-specific J1939 PGNs.
 const uint8_t J1939_SA_DCU = 0xA0;
 const uint8_t J1939_SA_PCU = 0xA1;
+const uint8_t J1939_SA_MCU = 0xA2;
 const uint32_t J1939_PGN_MCTL_DCU = 0x00EF00;
+const uint32_t J1939_PGN_LMSD_MCU = 0x00FF00;
 const uint32_t J1939_PGN_MSTA_PCU = 0x00FF01;
 J1939AddressClaim j1939Node;
 const unsigned long COMMAND_PERIOD_MS = 100;
@@ -97,6 +99,10 @@ uint16_t pcuDistanceCm = 0;
 int16_t pcuSpeedCmPerSecond = 0;
 bool pcuStatusReceived = false;
 unsigned long lastPcuStatusMs = 0;
+uint16_t mcuDistanceCm = 0;
+int16_t mcuSpeedCmPerSecond = 0;
+bool mcuStatusReceived = false;
+unsigned long lastMcuStatusMs = 0;
 unsigned long lastCommandTxMs = 0;
 unsigned long lastDisplayUpdateMs = 0;
 char lastDisplayLine1[21] = "";
@@ -169,9 +175,22 @@ void pollCan() {
 
   const uint32_t pgn = j1939GetPgn(packetId);
   const uint8_t sourceAddress = (uint8_t)(packetId & 0xFF);
-  if (!extendedFrame || pgn != J1939_PGN_MSTA_PCU ||
-      sourceAddress != J1939_SA_PCU || packetSize != 8 ||
-      bytesRead != 8 || payload[0] > PCU_FAULT) return;
+  if (!extendedFrame || packetSize != 8 || bytesRead != 8) return;
+
+  if (pgn == J1939_PGN_LMSD_MCU && sourceAddress == J1939_SA_MCU) {
+    mcuDistanceCm = (uint16_t)payload[0] | ((uint16_t)payload[1] << 8);
+    const uint16_t speedRaw = (uint16_t)payload[2] | ((uint16_t)payload[3] << 8);
+    const int32_t speedSigned = speedRaw <= 32767
+        ? (int32_t)speedRaw
+        : (int32_t)speedRaw - 65536L;
+    mcuSpeedCmPerSecond = (int16_t)speedSigned;
+    mcuStatusReceived = true;
+    lastMcuStatusMs = millis();
+    return;
+  }
+
+  if (pgn != J1939_PGN_MSTA_PCU || sourceAddress != J1939_SA_PCU ||
+      payload[0] > PCU_FAULT) return;
 
   pcuState = payload[0];
   pcuDistanceCm = (uint16_t)payload[1] | ((uint16_t)payload[2] << 8);
@@ -244,13 +263,29 @@ void showLines(const char* line1, const char* line2,
   lcd.print(paddedLine4);
 }
 
-void showTravelScreen(const char* title, const char* prompt) {
+void showTravelScreen(const char* title, const char* prompt,
+                      bool destinationIsMcu) {
   char distanceLine[21];
   char speedLine[21];
-  snprintf(distanceLine, sizeof(distanceLine), "PCU range: %u cm",
-           (unsigned int)pcuDistanceCm);
-  snprintf(speedLine, sizeof(speedLine), "PCU speed: %d cm/s",
-           (int)pcuSpeedCmPerSecond);
+  const bool destinationFresh = destinationIsMcu
+      ? mcuStatusReceived && millis() - lastMcuStatusMs <= STATUS_TIMEOUT_MS
+      : pcuStatusReceived && millis() - lastPcuStatusMs <= STATUS_TIMEOUT_MS &&
+          pcuDistanceCm != 0xFFFF;
+  const char* destinationName = destinationIsMcu ? "MCU" : "PCU";
+  const uint16_t distance = destinationIsMcu ? mcuDistanceCm : pcuDistanceCm;
+  const int16_t speed = destinationIsMcu
+      ? mcuSpeedCmPerSecond : pcuSpeedCmPerSecond;
+  if (destinationFresh) {
+    snprintf(distanceLine, sizeof(distanceLine), "%s range: %u cm",
+             destinationName, (unsigned int)distance);
+    snprintf(speedLine, sizeof(speedLine), "%s speed: %d cm/s",
+             destinationName, (int)speed);
+  } else {
+    snprintf(distanceLine, sizeof(distanceLine), "%s range: --",
+             destinationName);
+    snprintf(speedLine, sizeof(speedLine), "%s speed: --",
+             destinationName);
+  }
   showLines(title, distanceLine, speedLine, prompt);
 }
 
@@ -275,20 +310,20 @@ void updateDisplay() {
       showLines("Checking lidar", "Please wait...", "", "");
       break;
     case PCU_HOMING:
-      showTravelScreen("Returning home", "A: end session");
+      showTravelScreen("Returning home", "A: end session", false);
       break;
     case PCU_AT_HOME:
       if (sessionEnding) showLines("Session ended", "Target is at home", "", "#: start again");
       else showLines("Target is at home", "#: travel to MCU", "", "A: end session");
       break;
     case PCU_TO_MCU:
-      showTravelScreen("Moving to MCU", "A: return home");
+      showTravelScreen("Moving to MCU", "A: return home", true);
       break;
     case PCU_AT_MCU:
       showLines("Stopped at MCU", "*: return to PCU", "", "A: end session");
       break;
     case PCU_TO_HOME:
-      showTravelScreen("Returning home", "A: end session");
+      showTravelScreen("Returning home", "A: end session", false);
       break;
     case PCU_FAULT:
     default:

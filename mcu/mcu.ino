@@ -13,6 +13,9 @@ TF Lidar = {0, 0, 0, false};
 int previous_distance = 0;
 unsigned long previous_time = 0;
 const unsigned long sampling_interval = 100; // Sampling interval in milliseconds
+const int SPEED_FILTER_WEIGHT = 3; // 3/4 previous value, 1/4 new sample.
+int32_t filteredSpeedX4 = 0;
+bool haveFilteredSpeed = false;
 
 // Provisional local addresses for this three-node test network.
 const uint8_t J1939_SA_MCU = 0xA2;
@@ -112,6 +115,15 @@ void loop() {
     }
     if (speed_cm_s > 32767) speed_cm_s = 32767;
     if (speed_cm_s < -32768) speed_cm_s = -32768;
+
+    if (!haveFilteredSpeed) {
+      filteredSpeedX4 = speed_cm_s * 4;
+      haveFilteredSpeed = true;
+    } else {
+      filteredSpeedX4 = (SPEED_FILTER_WEIGHT * filteredSpeedX4 +
+                         speed_cm_s * 4) / 4;
+    }
+    speed_cm_s = filteredSpeedX4 / 4;
 
     previous_distance = distance_cm;
     previous_time = current_time;

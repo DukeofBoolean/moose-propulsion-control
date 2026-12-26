@@ -45,6 +45,7 @@ unsigned long previousLocalSampleMs = 0;
 unsigned long lastLocalSampleMs = 0;
 int localDistanceCm = 0;
 int localSpeedCmPerSecond = 0;
+int32_t filteredLocalSpeedX4 = 0;
 bool haveLocalSample = false;
 
 int remoteDistanceCm = 0;
@@ -60,6 +61,17 @@ const uint8_t MOTOR_PWM_PROGRAM_1 = 50;
 const int END_DISTANCE_CM = 10;
 const int SPEED_ZERO_THRESHOLD_CM_S = 1;
 const unsigned long STOP_CONFIRM_MS = 1000;
+const int SPEED_FILTER_WEIGHT = 3;  // 3/4 previous value, 1/4 new sample.
+
+int updateFilteredSpeed(int sample, int32_t* filteredSpeedX4, bool firstSample) {
+  if (firstSample) {
+    *filteredSpeedX4 = (int32_t)sample * 4;
+  } else {
+    *filteredSpeedX4 = (SPEED_FILTER_WEIGHT * *filteredSpeedX4 +
+                        (int32_t)sample * 4) / 4;
+  }
+  return (int)(*filteredSpeedX4 / 4);
+}
 
 uint8_t requestedCommand = COMMAND_HOLD;
 uint8_t requestedProgram = 0;
@@ -150,9 +162,10 @@ void updateLocalLidar() {
     long speed = distanceChange * 1000L / (long)elapsedMs;
     if (speed > 32767L) speed = 32767L;
     if (speed < -32768L) speed = -32768L;
-    localSpeedCmPerSecond = (int)speed;
+    localSpeedCmPerSecond = updateFilteredSpeed((int)speed,
+                                                 &filteredLocalSpeedX4, false);
   } else {
-    localSpeedCmPerSecond = 0;
+    localSpeedCmPerSecond = updateFilteredSpeed(0, &filteredLocalSpeedX4, true);
   }
 
   previousLocalDistance = currentDistance;
@@ -199,6 +212,7 @@ void pollCan() {
         ? (int32_t)speedRaw
         : (int32_t)speedRaw - 65536L;
     remoteDistanceCm = (int)distance;
+    // The MCU filters its speed before transmitting it over CAN.
     remoteSpeedCmPerSecond = (int)speed;
     lastRemoteSampleMs = millis();
     haveRemoteSample = true;
