@@ -137,15 +137,22 @@ void processKey(char key) {
     return;
   }
 
+  const bool statusFresh = pcuStatusReceived &&
+      (millis() - lastPcuStatusMs <= STATUS_TIMEOUT_MS);
+
   // A always requests a controlled return to the PCU once a program is chosen.
   if (key == 'A') {
     sessionEnding = true;
-    setCommand(COMMAND_HOME);
+    if (statusFresh && pcuState == PCU_FAULT) {
+      // A is also the explicit operator retry after a latched PCU fault.
+      desiredCommand = COMMAND_HOME;
+      commandSequence++;
+    } else {
+      setCommand(COMMAND_HOME);
+    }
     return;
   }
 
-  const bool statusFresh = pcuStatusReceived &&
-      (millis() - lastPcuStatusMs <= STATUS_TIMEOUT_MS);
   if (!statusFresh) return;
 
   if (key == '#' && pcuState == PCU_AT_HOME) {

@@ -95,6 +95,10 @@ unsigned long travelWatchStartMs = 0;
 bool blindTravelTimerRunning = false;
 unsigned long blindTravelTimeoutMs = 0;
 bool destinationLidarSeen = false;
+bool faultLatched = false;
+uint8_t faultCommandSequence = 0;
+bool homeEndpointReached = false;
+bool mcuEndpointReached = false;
 
 void motor_forward_constant(uint8_t pwm) {
   digitalWrite(a1, HIGH);
@@ -123,6 +127,15 @@ void resetTravelWatchdog() {
   blindTravelTimerRunning = false;
   blindTravelTimeoutMs = 0;
   destinationLidarSeen = false;
+}
+
+void latchFault() {
+  motor_brake();
+  pcuState = PCU_FAULT;
+  faultLatched = true;
+  faultCommandSequence = lastCommandSequence;
+  resetStationaryTimer();
+  resetTravelWatchdog();
 }
 
 unsigned long blindAcquireTimeoutForSpeed(int speedCmPerSecond) {
@@ -315,12 +328,17 @@ void pollCan() {
 }
 
 void updateMotion() {
+  // A fault stays stopped until the DCU sends a new command sequence. This
+  // makes an operator retry deliberate, even if a stale sensor recovers.
+  if (faultLatched) {
+    motor_brake();
+    if (lastCommandSequence == faultCommandSequence) return;
+    faultLatched = false;
+  }
+
   if (!j1939Node.mayTransmitApplication() || !haveDcuCommand ||
       millis() - lastDcuCommandMs > CAN_TIMEOUT_MS) {
-    motor_brake();
-    pcuState = PCU_FAULT;
-    resetStationaryTimer();
-    resetTravelWatchdog();
+    latchFault();
     return;
   }
 
@@ -333,10 +351,7 @@ void updateMotion() {
   }
 
   if (requestedProgram != 1) {
-    motor_brake();
-    pcuState = PCU_FAULT;
-    resetStationaryTimer();
-    resetTravelWatchdog();
+    latchFault();
     return;
   }
 
@@ -346,7 +361,8 @@ void updateMotion() {
   const bool atHomeRange = localDistanceCm <= END_DISTANCE_CM;
 
   if (requestedCommand == COMMAND_HOME || requestedCommand == COMMAND_TO_PCU) {
-    if (localFresh && atHomeRange) {
+    if (localFresh && atHomeRange) homeEndpointReached = true;
+    if (homeEndpointReached) {
       motor_brake();
       pcuState = stoppedForOneSecond(localSpeedCmPerSecond)
           ? PCU_AT_HOME
@@ -363,12 +379,11 @@ void updateMotion() {
       }
       if (!destinationLidarAllowsTravel(PCU_TO_HOME, localFresh,
                                         remoteFresh, remoteSpeedCmPerSecond)) {
-        motor_brake();
-        pcuState = PCU_FAULT;
-        resetStationaryTimer();
-        resetTravelWatchdog();
+        latchFault();
         return;
       }
+      // Returning from the MCU means the MCU endpoint is no longer active.
+      mcuEndpointReached = false;
       resetStationaryTimer();
       pcuState = PCU_TO_HOME;
       motor_backward_constant(pwm);
@@ -379,11 +394,8 @@ void updateMotion() {
   // A trip toward the MCU is only allowed after the PCU has verified home.
   if (requestedCommand == COMMAND_TO_MCU) {
     if (pcuState != PCU_TO_MCU && pcuState != PCU_AT_MCU) {
-      if (!localFresh || !atHomeRange) {
-        motor_brake();
-        pcuState = PCU_FAULT;
-        resetStationaryTimer();
-        resetTravelWatchdog();
+      if (!localFresh || (!atHomeRange && !homeEndpointReached)) {
+        latchFault();
         return;
       }
 
@@ -395,16 +407,18 @@ void updateMotion() {
       pcuState = PCU_AT_HOME;
     }
 
+    // The target has left the PCU endpoint and is beginning a new trip.
+    homeEndpointReached = false;
+
     if (!destinationLidarAllowsTravel(PCU_TO_MCU, remoteFresh, localFresh,
                                       localSpeedCmPerSecond)) {
-      motor_brake();
-      pcuState = PCU_FAULT;
-      resetStationaryTimer();
-      resetTravelWatchdog();
+      latchFault();
       return;
     }
 
-    if (remoteFresh && remoteDistanceCm <= END_DISTANCE_CM) {
+    if (remoteFresh && remoteDistanceCm <= END_DISTANCE_CM)
+      mcuEndpointReached = true;
+    if (mcuEndpointReached) {
       motor_brake();
       pcuState = stoppedForOneSecond(remoteSpeedCmPerSecond)
           ? PCU_AT_MCU

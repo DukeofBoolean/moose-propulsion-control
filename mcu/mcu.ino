@@ -66,7 +66,6 @@ void getLidarData(TF* lidar)
 
 void setup() {
   Serial.begin(115200);
-  while (!Serial);
   
   Serial.println("CAN Sender");
 
