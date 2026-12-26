@@ -61,6 +61,14 @@ const uint8_t MOTOR_PWM_PROGRAM_1 = 50;
 const int END_DISTANCE_CM = 10;
 const int SPEED_ZERO_THRESHOLD_CM_S = 1;
 const unsigned long STOP_CONFIRM_MS = 1000;
+// Approximate geometry for the two-lidar blind-stretch watchdog.
+const uint16_t TRACK_SPAN_CM = 2000;
+const uint16_t LIDAR_MAX_RANGE_CM = 800;
+const unsigned long BLIND_ACQUIRE_MARGIN_MS = 500;
+const unsigned long BLIND_ACQUIRE_MAX_MS = 5000;
+const unsigned long BLIND_ACQUIRE_MIN_MS = 1500;
+const uint8_t BLIND_ACQUIRE_SPEED_MARGIN_PERCENT = 25;
+const uint8_t BLIND_ENDPOINT_DISTANCE_BUDGET_PERCENT = 50;
 const int SPEED_FILTER_WEIGHT = 3;  // 3/4 previous value, 1/4 new sample.
 
 int updateFilteredSpeed(int sample, int32_t* filteredSpeedX4, bool firstSample) {
@@ -82,6 +90,11 @@ uint8_t pcuState = PCU_BOOT_WAIT;
 unsigned long stationaryStartMs = 0;
 bool stationaryTimerRunning = false;
 unsigned long lastStatusTxMs = 0;
+uint8_t watchedTravelState = 0xFF;
+unsigned long travelWatchStartMs = 0;
+bool blindTravelTimerRunning = false;
+unsigned long blindTravelTimeoutMs = 0;
+bool destinationLidarSeen = false;
 
 void motor_forward_constant(uint8_t pwm) {
   digitalWrite(a1, HIGH);
@@ -103,6 +116,76 @@ void motor_brake() {
 
 void resetStationaryTimer() {
   stationaryTimerRunning = false;
+}
+
+void resetTravelWatchdog() {
+  watchedTravelState = 0xFF;
+  blindTravelTimerRunning = false;
+  blindTravelTimeoutMs = 0;
+  destinationLidarSeen = false;
+}
+
+unsigned long blindAcquireTimeoutForSpeed(int speedCmPerSecond) {
+  const uint16_t blindGapCm = TRACK_SPAN_CM > 2 * LIDAR_MAX_RANGE_CM
+      ? TRACK_SPAN_CM - 2 * LIDAR_MAX_RANGE_CM
+      : 0;
+  int speed = abs(speedCmPerSecond);
+  if (speed < 1) return 0;
+
+  const unsigned long expectedMs =
+      (unsigned long)blindGapCm * 1000UL / (unsigned long)speed;
+  unsigned long timeoutMs =
+      expectedMs * (100 + BLIND_ACQUIRE_SPEED_MARGIN_PERCENT) / 100 +
+      BLIND_ACQUIRE_MARGIN_MS;
+  if (timeoutMs < BLIND_ACQUIRE_MIN_MS) timeoutMs = BLIND_ACQUIRE_MIN_MS;
+  if (timeoutMs > BLIND_ACQUIRE_MAX_MS) timeoutMs = BLIND_ACQUIRE_MAX_MS;
+
+  // Keep the blind allowance within half of the distance remaining to the
+  // destination, including travel during the 500 ms freshness timeout.
+  const uint16_t distanceAtSourceRangeExitCm =
+      TRACK_SPAN_CM > LIDAR_MAX_RANGE_CM
+          ? TRACK_SPAN_CM - LIDAR_MAX_RANGE_CM
+          : 0;
+  const unsigned long distanceDuringStaleWindowCm =
+      (unsigned long)speed * CAN_TIMEOUT_MS / 1000UL;
+  const uint16_t remainingAfterStaleCm =
+      distanceAtSourceRangeExitCm > distanceDuringStaleWindowCm
+          ? distanceAtSourceRangeExitCm - distanceDuringStaleWindowCm
+          : 0;
+  const unsigned long endpointBudgetMs =
+      (unsigned long)remainingAfterStaleCm * 1000UL /
+      (unsigned long)speed * BLIND_ENDPOINT_DISTANCE_BUDGET_PERCENT / 100;
+  if (timeoutMs > endpointBudgetMs) timeoutMs = endpointBudgetMs;
+  return timeoutMs;
+}
+
+bool destinationLidarAllowsTravel(uint8_t travelState, bool destinationFresh,
+                                  bool sourceFresh, int sourceSpeedCmPerSecond) {
+  const unsigned long now = millis();
+  if (watchedTravelState != travelState) {
+    watchedTravelState = travelState;
+    blindTravelTimerRunning = false;
+    destinationLidarSeen = destinationFresh;
+  } else if (destinationFresh) {
+    destinationLidarSeen = true;
+  }
+
+  if (destinationFresh) return true;
+  if (destinationLidarSeen) return false;
+  if (sourceFresh) {
+    // The source lidar still tracks the target, so the blind stretch has not
+    // started yet and should not consume its acquisition window.
+    blindTravelTimerRunning = false;
+    return true;
+  }
+  if (!blindTravelTimerRunning) {
+    travelWatchStartMs = now;
+    blindTravelTimeoutMs =
+        blindAcquireTimeoutForSpeed(sourceSpeedCmPerSecond);
+    blindTravelTimerRunning = true;
+  }
+  if (blindTravelTimeoutMs == 0) return false;
+  return now - travelWatchStartMs <= blindTravelTimeoutMs;
 }
 
 bool stoppedForOneSecond(int speedCmPerSecond) {
@@ -237,6 +320,7 @@ void updateMotion() {
     motor_brake();
     pcuState = PCU_FAULT;
     resetStationaryTimer();
+    resetTravelWatchdog();
     return;
   }
 
@@ -244,6 +328,7 @@ void updateMotion() {
     motor_brake();
     pcuState = localLidarFresh() ? PCU_WAIT_FOR_LIDAR : PCU_BOOT_WAIT;
     resetStationaryTimer();
+    resetTravelWatchdog();
     return;
   }
 
@@ -251,26 +336,39 @@ void updateMotion() {
     motor_brake();
     pcuState = PCU_FAULT;
     resetStationaryTimer();
-    return;
-  }
-
-  if (!localLidarFresh()) {
-    motor_brake();
-    pcuState = PCU_WAIT_FOR_LIDAR;
-    resetStationaryTimer();
+    resetTravelWatchdog();
     return;
   }
 
   const uint8_t pwm = MOTOR_PWM_PROGRAM_1;
+  const bool localFresh = localLidarFresh();
+  const bool remoteFresh = remoteLidarFresh();
   const bool atHomeRange = localDistanceCm <= END_DISTANCE_CM;
 
   if (requestedCommand == COMMAND_HOME || requestedCommand == COMMAND_TO_PCU) {
-    if (atHomeRange) {
+    if (localFresh && atHomeRange) {
       motor_brake();
       pcuState = stoppedForOneSecond(localSpeedCmPerSecond)
           ? PCU_AT_HOME
           : PCU_HOMING;
     } else {
+      const bool alreadyOnTravelRoute = pcuState == PCU_TO_HOME ||
+                                        pcuState == PCU_TO_MCU;
+      if (!localFresh && !remoteFresh && !alreadyOnTravelRoute) {
+        motor_brake();
+        pcuState = PCU_WAIT_FOR_LIDAR;
+        resetStationaryTimer();
+        resetTravelWatchdog();
+        return;
+      }
+      if (!destinationLidarAllowsTravel(PCU_TO_HOME, localFresh,
+                                        remoteFresh, remoteSpeedCmPerSecond)) {
+        motor_brake();
+        pcuState = PCU_FAULT;
+        resetStationaryTimer();
+        resetTravelWatchdog();
+        return;
+      }
       resetStationaryTimer();
       pcuState = PCU_TO_HOME;
       motor_backward_constant(pwm);
@@ -280,18 +378,12 @@ void updateMotion() {
 
   // A trip toward the MCU is only allowed after the PCU has verified home.
   if (requestedCommand == COMMAND_TO_MCU) {
-    if (!remoteLidarFresh()) {
-      motor_brake();
-      pcuState = PCU_WAIT_FOR_LIDAR;
-      resetStationaryTimer();
-      return;
-    }
-
     if (pcuState != PCU_TO_MCU && pcuState != PCU_AT_MCU) {
-      if (!atHomeRange) {
+      if (!localFresh || !atHomeRange) {
         motor_brake();
         pcuState = PCU_FAULT;
         resetStationaryTimer();
+        resetTravelWatchdog();
         return;
       }
 
@@ -303,7 +395,16 @@ void updateMotion() {
       pcuState = PCU_AT_HOME;
     }
 
-    if (remoteDistanceCm <= END_DISTANCE_CM) {
+    if (!destinationLidarAllowsTravel(PCU_TO_MCU, remoteFresh, localFresh,
+                                      localSpeedCmPerSecond)) {
+      motor_brake();
+      pcuState = PCU_FAULT;
+      resetStationaryTimer();
+      resetTravelWatchdog();
+      return;
+    }
+
+    if (remoteFresh && remoteDistanceCm <= END_DISTANCE_CM) {
       motor_brake();
       pcuState = stoppedForOneSecond(remoteSpeedCmPerSecond)
           ? PCU_AT_MCU
